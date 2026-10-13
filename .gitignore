@@ -1,0 +1,23 @@
+# Sequence data
+*.fastq
+*.fastq.gz
+*.fq.gz
+*.fasta
+*.fasta.gz
+*.bam
+reads/
+mapping/
+
+# Results and R data objects
+results/
+*.rds
+.RData
+.Rhistory
+.Rproj.user/
+
+# Rendered output
+*.html
+*_files/
+
+CLAUDE.md
+.DS_Store

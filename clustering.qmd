@@ -1,0 +1,527 @@
+---
+title: "Microbiome analysis"
+Author: "Marko Suokas"
+format:
+  html:
+    theme: spacelab
+    code-tools: true
+mainfont: Aptos
+monofont: PT Mono
+always_allow_html: true
+editor: visual
+---
+
+```{js, echo = FALSE}
+
+document.addEventListener("DOMContentLoaded", function() {
+  // Function to get computed color from CSS variables or computed styles
+  function getThemeColor(varName, fallback) {
+    const root = document.documentElement;
+    const color = getComputedStyle(root).getPropertyValue(varName).trim();
+    return color || fallback;
+  }
+
+  // Extract theme colors from Quarto
+  const primaryColor = getThemeColor('--bs-primary', '#0d6efd');
+  const secondaryColor = getThemeColor('--bs-secondary', '#6c757d');
+  const bodyBg = getThemeColor('--bs-body-bg', '#ffffff');
+  const bodyColor = getThemeColor('--bs-body-color', '#212529');
+  const borderColor = getThemeColor('--bs-border-color', '#dee2e6');
+
+  // For striped rows, try to get the striped background color
+  const stripedBg = getThemeColor('--bs-table-striped-bg', 'rgba(0, 0, 0, 0.05)');
+
+  // Try to get code block background color - using light variant
+  const codeBg = getThemeColor('--bs-light', getThemeColor('--bs-light-bg', '#f8f9fa'));
+
+  // Log colors for debugging
+  console.log('Theme colors:', {
+    primary: primaryColor,
+    secondary: secondaryColor,
+    bodyBg: bodyBg,
+    bodyColor: bodyColor,
+    border: borderColor,
+    striped: stripedBg,
+    codeBg: codeBg
+  });
+
+  // Select all tables (adjust selector as needed)
+  const tables = document.querySelectorAll('table.table, .quarto-table table');
+
+  tables.forEach(table => {
+    // Style table border
+    table.style.borderColor = borderColor;
+
+    // Style header
+    const header = table.querySelector('thead');
+    if (header) {
+      header.style.backgroundColor = primaryColor;
+      header.style.color = '#ffffff'; // Usually white text on primary color
+      header.style.borderColor = primaryColor;
+
+      // Style header cells
+      const headerCells = header.querySelectorAll('th');
+      headerCells.forEach(cell => {
+        cell.style.borderColor = 'rgba(255, 255, 255, 0.3)';
+      });
+    }
+
+    // Style body rows
+    const rows = table.querySelectorAll('tbody > tr');
+    rows.forEach((row, index) => {
+      if (index % 2 === 0) {
+        // Even rows - use stripped background
+        row.style.backgroundColor = stripedBg;
+      } else {
+        // Odd rows - use body background
+        row.style.backgroundColor = bodyBg;
+      }
+
+      // Style cells
+      const cells = row.querySelectorAll('td');
+      cells.forEach(cell => {
+        cell.style.borderColor = borderColor;
+        cell.style.color = bodyColor;
+      });
+    });
+
+    // Add hover effect
+    table.addEventListener('mouseover', function(e) {
+      const row = e.target.closest('tbody tr');
+      if (row) {
+        row.style.backgroundColor = secondaryColor;
+        row.style.color = '#ffffff';
+        row.style.transition = 'all 0.2s ease';
+      }
+    });
+
+    table.addEventListener('mouseout', function(e) {
+      const row = e.target.closest('tbody tr');
+      if (row) {
+        const index = Array.from(row.parentElement.children).indexOf(row);
+        row.style.backgroundColor = index % 2 === 0 ? stripedBg : bodyBg;
+        row.style.color = bodyColor;
+      }
+    });
+  });
+
+  // Style code chunks
+  console.log('Setting up code chunk styles');
+
+  const codeChunks = document.querySelectorAll('div.sourceCode');
+  console.log('Found code chunks:', codeChunks.length);
+
+  // Create a style element to inject CSS rules
+  // We'll use a nice constant light color for background since Quarto's inline style is hard to override
+  const styleEl = document.createElement('style');
+  styleEl.textContent = `
+    div.sourceCode {
+      border-left: 4px solid ${primaryColor} !important;
+      border-radius: 4px !important;
+    }
+
+    p code, li code, td code, th code {
+      background-color: ${codeBg} !important;
+      color: ${primaryColor} !important;
+      padding: 0.2em 0.4em !important;
+      border-radius: 3px !important;
+    }
+  `;
+  document.head.appendChild(styleEl);
+
+  console.log('Code chunk styles injected - border will use theme primary color');
+});
+
+```
+
+```{r, include = FALSE, message = FALSE}
+
+knitr::opts_chunk$set(warning = FALSE , message = FALSE)
+
+library(tidyverse)
+library(knitr)
+library(kableExtra)
+library(mia)
+library(miaViz)
+library(scater)
+library(ggthemes)
+library(ggsci)
+library(ggpubr)
+library(ggrepel)
+library(RColorBrewer)
+library(pheatmap)
+library(bluster)
+library(cluster)
+library(vegan)
+```
+
+### Prevalent genera in all samples
+
+Genus that exist at least in half of the samples and have minimum abundance 1 % of total
+
+```{r, fig.dim = c(7,4)}
+
+tse <- readRDS("tse.rds")
+
+tse <- agglomerateByRank(tse, rank = "Genus", na.rm = TRUE)
+
+# Prevalence = fraction of samples where genus exceeds 1 % relative abundance
+rowData(tse)$prevalence <- getPrevalence(tse, detection = 1/100,
+                                         as.relative = TRUE)
+filtered_prevalence <- tse[rowData(tse)$prevalence >= 0.5,]
+
+plot <- plotRowData(filtered_prevalence, "prevalence", colour_by = "Genus")
+plot$scales$scales <- list()
+plot$layers[[2]]$aes_params$size <- 2.5
+plot + theme_pubclean(base_size = 10) + labs(color = "Genus")
+```
+
+### Phylum composition by batch number
+
+Samples are subset by batch, agglomerated to phylum level, and relative abundances are computed. The top 7 phyla by mean relative abundance are retained; remaining phyla are collapsed into an "Others" category. Data are reshaped to long format for plotting.
+
+```{r}
+
+# Batch 1
+tse <- readRDS("results/tse.rds")
+colData(tse)$Batch <- as.factor(colData(tse)$Batch)
+pb1 <- tse[,colData(tse)$Batch == 1]
+pb1 <- agglomerateByRank(pb1, rank = "Phylum", na.rm = T)
+pb1 <- transformAssay(pb1, method = "relabundance")
+top_features <- getTop(pb1, top = 7, method = "mean",
+                       assay.type = "relabundance")
+df_pb1 <- data.frame(assay(pb1, "relabundance"))
+df_pb1 <- df_pb1 %>% rownames_to_column(var = "Phylum") %>%
+    filter(Phylum %in% top_features) %>%
+    bind_rows(summarise(., Phylum = "Others", across(where(is.numeric),
+                                                    ~ 1 - sum(.))))
+pb1_long <- pivot_longer(df_pb1,
+                           cols = -Phylum,
+                           names_to = "Samples",
+                           values_to = "Abundance"
+                           )
+# Batch 2
+tse <- readRDS("results/tse.rds")
+colData(tse)$Batch <- as.factor(colData(tse)$Batch)
+pb2 <- tse[,colData(tse)$Batch == 2]
+pb2 <- agglomerateByRank(pb2, rank = "Phylum", na.rm = T)
+pb2 <- transformAssay(pb2, method = "relabundance")
+top_features <- getTop(pb2, top = 7, method = "mean",
+                       assay.type = "relabundance")
+df_pb2 <- data.frame(assay(pb2, "relabundance"))
+df_pb2 <- df_pb2 %>% rownames_to_column(var = "Phylum") %>%
+    filter(Phylum %in% top_features) %>%
+    bind_rows(summarise(., Phylum = "Others", across(where(is.numeric),
+                                                    ~ 1 - sum(.))))
+pb2_long <- pivot_longer(df_pb2,
+                           cols = -Phylum,
+                           names_to = "Samples",
+                           values_to = "Abundance"
+                           )
+```
+
+Stacked barplots show phylum-level relative abundance per sample. Batches are plotted separately and arranged vertically for direct comparison. Colors are from the IGV palette.
+
+```{r, fig.dim = c(7, 7)}
+
+phylum1 <- ggplot(pb1_long, aes(x = Samples, y = Abundance, fill = Phylum)) +
+    geom_bar(stat = "identity") + ggtitle("Batch1") +
+    theme_pubclean(base_size = 12) + 
+    theme(axis.text.x = element_text(angle = 90))
+phylum2 <- ggplot(pb2_long, aes(x = Samples, y = Abundance, fill = Phylum)) +
+    geom_bar(stat = "identity") + ggtitle("Batch2") +
+    theme_pubclean(base_size = 12) +
+    theme(axis.text.x = element_text(angle = 90))
+
+(phylum1 + scale_fill_igv()) /
+  (phylum2 + scale_fill_igv())
+```
+
+### Genus composition barplots by batch number
+
+Same approach as the phylum section but at genus level. The top 10 genera by mean relative abundance are retained per batch; the rest are merged into "Others". Data are reshaped to long format for plotting.
+
+```{r}
+
+# Batch 1
+tse <- readRDS("results/tse.rds")
+colData(tse)$Batch <- as.factor(colData(tse)$Batch)
+gb1 <- tse[,colData(tse)$Batch == 1]
+gb1 <- agglomerateByRank(gb1, rank = "Genus", na.rm = TRUE)
+gb1 <- transformAssay(gb1, method = "relabundance")
+top_features <- getTop(gb1, top = 10, method = "mean",
+                       assay.type = "relabundance")
+df_gb1 <- data.frame(assay(gb1, "relabundance"))
+df_gb1 <- df_gb1 %>% rownames_to_column(var = "Genus") %>%
+    filter(Genus %in% top_features) %>%
+    bind_rows(summarise(., Genus = "Others", across(where(is.numeric),
+                                                    ~ 1 - sum(.))))
+gb1_long <- pivot_longer(df_gb1,
+                           cols = -Genus,
+                           names_to = "Samples",
+                           values_to = "Abundance"
+                           )
+# Batch 2
+tse <- readRDS("results/tse.rds")
+colData(tse)$Batch <- as.factor(colData(tse)$Batch)
+gb2 <- tse[,colData(tse)$Batch == 2]
+gb2 <- agglomerateByRank(gb2, rank = "Genus", na.rm = TRUE)
+gb2 <- transformAssay(gb2, method = "relabundance")
+top_features <- getTop(gb2, top = 10, method = "mean",
+                       assay.type = "relabundance")
+df_gb2 <- data.frame(assay(gb2, "relabundance"))
+df_gb2 <- df_gb2 %>% rownames_to_column(var = "Genus") %>%
+    filter(Genus %in% top_features) %>%
+    bind_rows(summarise(., Genus = "Others", across(where(is.numeric),
+                                                    ~ 1 - sum(.))))
+gb2_long <- pivot_longer(df_gb2,
+                           cols = -Genus,
+                           names_to = "Samples",
+                           values_to = "Abundance"
+                           )
+```
+
+Stacked barplots show genus-level relative abundance per sample, with batches arranged vertically. Top 10 genera are shown per batch; remaining genera are collapsed into "Others".
+
+```{r, fig.dim = c(7, 7) }
+genus1 <- ggplot(gb1_long, aes(x = Samples, y = Abundance, fill = Genus)) +
+    geom_bar(stat = "identity") +
+    theme_pubclean(base_size = 12) +
+    theme(axis.text.x = element_text(angle = 90))
+genus2 <- ggplot(gb2_long, aes(x = Samples, y = Abundance, fill = Genus)) +
+    geom_bar(stat = "identity") +
+    theme_pubclean(base_size = 12) +
+    theme(axis.text.x = element_text(angle = 90))
+
+(genus1 + scale_fill_igv()) /
+  (genus2 + scale_fill_igv())
+```
+
+Heatmap representing top25 genera. Samples are clustered together by similarity. Relative abundance values are row-scaled by z-score
+
+```{r, fig.dim = c(7, 10)}
+
+tse <- readRDS("results/tse.rds")
+colData(tse)$Batch <- as.factor(colData(tse)$Batch)
+tse <- agglomerateByRank(tse, rank = "Genus", na.rm = FALSE)
+tse <- transformAssay(tse, method = "relabundance")
+
+assay_data <- assay(tse, "relabundance")
+
+# Replace internal feature IDs with readable taxonomy labels
+taxa <- data.frame(id = rownames(tse), label = getTaxonomyLabels(tse))
+rownames(assay_data) <- taxa$label
+
+# Rank by total abundance across all samples and keep top 25
+abundance <- rowSums(assay_data)
+top25 <- assay_data[order(abundance, decreasing = TRUE)[1:25], ]
+
+sample_names <- colData(tse)$Name
+batchnr <- colData(tse)$Batch
+colnames(top25) <- sample_names
+
+annotation_data <- data.frame(Batch = batchnr)
+rownames(annotation_data) <- sample_names
+annotation_colors <- list(Batch = c("1" = "royalblue", "2" = "limegreen"))
+
+pheatmap(
+  top25,
+  cluster_rows = FALSE,
+  cluster_cols = TRUE,
+  clustering_distance_cols = "euclidean",
+  main = "Top25 genera",
+  scale = "row",
+  color = brewer.pal(11, "RdBu"),
+  fontsize = 10,
+  fontsize_row = 10,
+  fontsize_col = 10,
+  annotation_col = annotation_data,
+  annotation_colors = annotation_colors)
+```
+
+### Alpha diversity measured by Shannon index
+
+Rarefaction to lowest common number is used to even count differences
+
+```{r shannon}
+
+tse <- readRDS("results/tse.rds")
+
+# sample = 17482 sets the rarefaction depth
+tse <- addAlpha(tse, assay.type = "counts",
+                index = "shannon_diversity",
+                sample = 17482)
+
+alpha_table <- data.frame(Sample = colData(tse)$Name,
+                          Shannon = colData(tse)$shannon_diversity)
+```
+
+Shannon index values per sample rendered as a formatted table.
+
+```{r alfa table}
+
+kable(alpha_table, digits = 2, caption = "Shannon diversity") %>%
+kable_styling(latex_options = c("HOLD_position", "striped"),
+font_size = 12) %>% row_spec(0, background = "steelblue", color = "ivory")
+```
+
+Shannon index measures both species richness and evenness. There is a clear difference in two batches. In first batch, diversity is increased during bioreactor treatment. In contrast, diversity in second batch is decreased heavily.
+
+### Beta diversity measured by Bray-Curtis dissimilarity
+
+Similarly to alpha diversity, data is rarefied to 17 482 counts
+
+```{r bray-curtis, fig.width = 7}
+
+tse <- readRDS("results/tse.rds")
+colData(tse)$Batch <- as.factor(colData(tse)$Batch)
+sample_names <- colData(tse)$Name
+
+# Rarefy to 17 482 counts inside getDissimilarity, then run PCoA
+tse <- runMDS(tse, FUN = getDissimilarity,
+              method = "bray", assay.type = "counts",
+              name = "MDS_bray", sample = 17482)
+
+bplot <- plotReducedDim(tse, "MDS_bray", colour_by = "Batch")
+
+# Proportion of variance explained by each axis
+e <- attr(reducedDim(tse, "MDS_bray"), "eig")
+rel_eig <- e / sum(e[e > 0])
+
+bplot <- bplot + labs(
+    x = paste("PCoA 1 (", round(100 * rel_eig[[1]], 1), "%", ")", sep = ""),
+    y = paste("PCoA 2 (", round(100 * rel_eig[[2]], 1), "%", ")", sep = "")) +
+  geom_text_repel(aes(label = sample_names), hjust = 0.3,
+                  vjust = -0.5, size = 2.5) +
+  theme_classic(base_size=12)
+
+bplot$scales$scales <- list()        # drop default colour scale; set manually below
+bplot$layers[[1]]$aes_params$size <- 2
+```
+
+```{r bcplot}
+
+bplot + scale_color_lancet(name = "Batch")
+```
+
+2D PCoA plot explains 73 % of total variance, which is great representation of community differences measured by Bray-Curtis. We can see clearly that raw, batch1 and batch2 bioreactor samples group together meaning their communities share similarities. But there are also changes happening during bioreactor treatment.
+
+### Dirichlet Multinomial Mixtures (DMM) analysis
+
+DMM analysis identifies subgroups from heterogeneous samples based on their microbial composition patterns. We cluster samples using three different prevalence thresholds (0.1, 0.2, and 0.3) after filtering out taxa rarer than 1/10000. Data is agglomerated to the genus level and clustering is performed on count data. Hellinger transformation is applied only for PCoA visualization.
+
+```{r dmm-analysis, fig.width = 12, fig.height = 10}
+library(patchwork)
+
+tse <- readRDS("tse.rds")
+
+# Genera level agglomeration
+tse_gen <- agglomerateByRank(tse, rank = "Genus", na.rm = TRUE)
+
+prevalences <- c(0.1, 0.2, 0.3)
+
+for (prev in prevalences) {
+  
+  # Filter rarer taxa than 1/10000 from data
+  prev_scores <- getPrevalence(tse_gen, detection = 1/10000, as.relative = TRUE)
+  tse_filt <- tse_gen[prev_scores >= prev, ]
+  
+  # DMM clustering on counts
+  set.seed(123)
+  tse_filt <- addCluster(
+      tse_filt,
+      assay.type = "counts",
+      name = "DMM",
+      DmmParam(k = 1:10, type = "laplace"),
+      MARGIN = "samples",
+      full = TRUE,
+      clust.col = "dmmclust")
+  
+  # Best model and k-value
+  best_k <- length(unique(colData(tse_filt)$dmmclust))
+  best_model_list <- metadata(tse_filt)$DMM$dmm[best_k]
+  
+  # Hellinger transformation ONLY for PCoA visualization
+  tse_filt <- transformAssay(tse_filt, method = "hellinger")
+  tse_filt <- scater::runMDS(tse_filt, FUN = vegan::vegdist, method = "bray", 
+                             assay.type = "hellinger", name = "MDS_bray")
+  
+  pcoa_plot <- scater::plotReducedDim(tse_filt, "MDS_bray", colour_by = "dmmclust") +
+    theme_classic(base_size = 12) + 
+    labs(title = paste0("DMM PCoA (Prev=", prev, ", k=", best_k, ")"))
+  
+  # Extract and plot drivers (from DMM fit on counts)
+  drivers <- as.data.frame(best_model_list[[1]]@fit$Estimate)
+  colnames(drivers) <- paste0("Cluster", seq_len(ncol(drivers)))
+  drivers_centered <- scale(drivers, center = TRUE, scale = FALSE)
+  
+  driver_plot <- plotLoadings(as.matrix(drivers_centered), ncomponents = best_k) +
+    theme_pubclean(base_size = 12) +
+    labs(title = paste0("DMM Drivers (Prev=", prev, ")"))
+  
+  # Print the plot for this prevalence level individually
+  print(pcoa_plot / driver_plot)
+}
+```
+
+### Bluster Clustering (PAM)
+
+We perform a similar clustering experiment using the `bluster` package (Partitioning Around Medoids) on count data. The optimal k-value (from 2 to 4) is determined automatically using the maximum average silhouette width.
+
+```{r bluster-analysis, fig.width = 12, fig.height = 10}
+
+for (prev in prevalences) {
+  
+  # Filter rarer taxa than 1/10000 from data
+  prev_scores <- getPrevalence(tse_gen, detection = 1/10000, as.relative = TRUE)
+  tse_filt <- tse_gen[prev_scores >= prev, ]
+  
+  # Distance matrix on counts data for clustering
+  dist_mat <- vegan::vegdist(t(assay(tse_filt, "counts")), method = "bray")
+  
+  # Determine optimal k using Silhouette width on counts
+  # Note: transpose assay to cluster samples, not taxa!
+  sil_widths <- sapply(2:10, function(k) {
+    clust <- clusterRows(t(assay(tse_filt, "counts")), PamParam(centers = k))
+    sil <- cluster::silhouette(as.integer(clust), dist_mat)
+    mean(sil[, 3])
+  })
+  best_k <- (2:10)[which.max(sil_widths)]
+  
+  # Cluster with optimal k on counts
+  tse_filt <- addCluster(
+    tse_filt,
+    assay.type = "counts",
+    name = "PAM",
+    MARGIN = "samples",
+    PamParam(centers = best_k),
+    clust.col = "pamclust"
+  )
+  
+  # Hellinger transformation ONLY for PCoA visualization
+  tse_filt <- transformAssay(tse_filt, method = "hellinger")
+  tse_filt <- scater::runMDS(tse_filt, FUN = vegan::vegdist, method = "bray", 
+                             assay.type = "hellinger", name = "MDS_bray")
+  
+  pcoa_plot <- scater::plotReducedDim(tse_filt, "MDS_bray", colour_by = "pamclust") +
+    theme_classic(base_size = 12) +
+    labs(title = paste0("PAM PCoA (Prev=", prev, ", k=", best_k, ")"))
+  
+  # Extract drivers (mean counts abundance per cluster)
+  pam_clusters <- colData(tse_filt)$pamclust
+  centers <- sapply(levels(pam_clusters), function(cl) {
+    rowMeans(assay(tse_filt, "counts")[, pam_clusters == cl, drop = FALSE])
+  })
+  colnames(centers) <- paste0("Cluster", seq_len(ncol(centers)))
+  
+  # Center across clusters for plotting
+  centers_centered <- scale(centers, center = TRUE, scale = FALSE)
+  
+  driver_plot <- plotLoadings(as.matrix(centers_centered), ncomponents = best_k) +
+    theme_pubclean(base_size = 12) +
+    labs(title = paste0("PAM Drivers (Prev=", prev, ")"))
+  
+  # Print the plot for this prevalence level individually
+  print(pcoa_plot / driver_plot)
+}
+```

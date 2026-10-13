@@ -1,0 +1,563 @@
+---
+title: "Nanopore sequence processing"
+author:
+  - name: "Marko Suokas"
+    affiliations: "BCO Sequencing Center"
+format:
+  html:
+    theme: litera
+    code-tools: true
+editor: visual
+params:
+  marker: "16S"   # "16S" or "ITS"
+  demux: true     # false for multi-run datasets (reads prepared manually)
+---
+
+```{=html}
+<script>
+window.addEventListener("load", function() {
+  function getBsColor(bgClass) {
+    var el = document.createElement('div');
+    el.className = bgClass;
+    el.style.cssText = 'position:fixed;visibility:hidden;width:1px;height:1px';
+    document.body.appendChild(el);
+    void el.offsetHeight;
+    var color = window.getComputedStyle(el).backgroundColor;
+    document.body.removeChild(el);
+    return (color && color !== 'rgba(0, 0, 0, 0)' && color !== 'rgb(0, 0, 0)') ? color : null;
+  }
+
+  var primaryColor   = getBsColor('bg-primary')  || '#0d6efd';
+  var bodyBg         = window.getComputedStyle(document.body).backgroundColor || '#ffffff';
+  var bodyColor      = window.getComputedStyle(document.body).color           || '#212529';
+  var borderColor    = getComputedStyle(document.documentElement).getPropertyValue('--bs-border-color').trim() || '#dee2e6';
+  var stripedBg      = 'rgba(0, 0, 0, 0.05)';
+  var codeBg         = getBsColor('bg-light') || '#f8f9fa';
+
+  // Parse primary color into r/g/b and build a light tint for hover
+  var hoverBg = primaryColor;
+  var hoverColor = '#ffffff';
+  var m = primaryColor.match(/\d+/g);
+  if (m && m.length >= 3) {
+    var r = Math.round(parseInt(m[0]) * 0.3 + 255 * 0.7);
+    var g = Math.round(parseInt(m[1]) * 0.3 + 255 * 0.7);
+    var b = Math.round(parseInt(m[2]) * 0.3 + 255 * 0.7);
+    hoverBg    = 'rgb(' + r + ',' + g + ',' + b + ')';
+    hoverColor = bodyColor; // dark text on light tint
+  }
+
+  const tables = document.querySelectorAll('table.table, .quarto-table table');
+  tables.forEach(table => {
+    table.style.borderColor = borderColor;
+
+    const header = table.querySelector('thead');
+    if (header) {
+      header.style.backgroundColor = primaryColor;
+      header.style.color = '#ffffff';
+      header.style.borderColor = primaryColor;
+      header.querySelectorAll('th').forEach(cell => {
+        cell.style.borderColor = 'rgba(255, 255, 255, 0.3)';
+      });
+    }
+
+    const rows = table.querySelectorAll('tbody > tr');
+    rows.forEach((row, index) => {
+      row.style.backgroundColor = index % 2 === 0 ? stripedBg : bodyBg;
+      row.querySelectorAll('td').forEach(cell => {
+        cell.style.borderColor = borderColor;
+        cell.style.color = bodyColor;
+      });
+    });
+
+    table.addEventListener('mouseover', function(e) {
+      const row = e.target.closest('tbody tr');
+      if (row) {
+        row.style.backgroundColor = hoverBg;
+        row.style.color = hoverColor;
+        row.style.transition = 'all 0.2s ease';
+      }
+    });
+    table.addEventListener('mouseout', function(e) {
+      const row = e.target.closest('tbody tr');
+      if (row) {
+        const index = Array.from(row.parentElement.children).indexOf(row);
+        row.style.backgroundColor = index % 2 === 0 ? stripedBg : bodyBg;
+        row.style.color = bodyColor;
+      }
+    });
+  });
+
+  const styleEl = document.createElement('style');
+  styleEl.textContent =
+    'div.sourceCode { border-left: 4px solid ' + primaryColor + ' !important; border-radius: 4px !important; }' +
+    'p code, li code, td code, th code { background-color: ' + codeBg + ' !important; color: ' + primaryColor + ' !important; padding: 0.2em 0.4em !important; border-radius: 3px !important; }';
+  document.head.appendChild(styleEl);
+});
+</script>
+```
+
+```{r global_settings, include = FALSE, message = FALSE}
+
+# R Libraries
+library(Rsamtools)
+library(GenomicAlignments)
+library(tidyverse)
+library(kableExtra)
+library(ggthemes)
+library(mia)
+library(nanoporeQC)
+
+# Global options
+knitr::opts_chunk$set(warning = FALSE , message = FALSE)
+
+# Assign variables — passed to bash chunks as environment variables
+# Two logical cores are left free to keep the system usable during long renders
+Sys.setenv(N_THREADS = max(1, parallel::detectCores() - 2))
+
+# Marker and demultiplexing mode from YAML params (defaults when run interactively)
+marker <- if (exists("params") && !is.null(params$marker)) params$marker else "16S"
+demux  <- if (exists("params") && !is.null(params$demux)) params$demux else TRUE
+stopifnot(marker %in% c("16S", "ITS"))
+
+# Marker-specific reference files and read directory for dereplication
+ref <- list(
+  "16S" = list(mmi  = "~/reference/silva-ref.mmi",
+               taxa = "~/reference/silva-1382-taxa.tsv",
+               reads = "reads/demuxed/trimmed_reads"),
+  "ITS" = list(mmi  = "~/reference/unite-ref.mmi",
+               taxa = "~/reference/unite-taxa.tsv",
+               reads = "reads/its")
+)[[marker]]
+
+Sys.setenv(MARKER = marker,
+           DEMUX = tolower(demux),
+           REF_MMI = path.expand(ref$mmi),
+           REF_TAXA = path.expand(ref$taxa),
+           READ_DIR = ref$reads)
+
+```
+
+### Conda environment
+
+The pipeline is designed around a conda environment (Miniconda or Miniforge) that manages Python and all bioinformatics tool dependencies. After conda installation, initialization (`conda init`) needs to be executed so that conda is available to all applications including RStudio. If conda has not yet been installed, download Miniforge from https://github.com/conda-forge/miniforge — it supports ARM64, x86_64, and Linux natively.
+
+The environment used in the pipeline is named `python-311` containing Python 3.11 and the required tools. Python 3.11 is recommended for compatibility across both ARM64 (Apple Silicon) and x86_64 (Intel) systems. Create the environment once with:
+
+``` bash
+conda env create -f environment.yml
+```
+
+``` yaml
+name: python-311
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.11
+  - pysam
+  - pandas
+  - biopython
+  - pyyaml
+  - vsearch
+  - minimap2
+  - samtools
+  - hmmer
+  - pigz
+  - itsxrust
+```
+
+ITS processing additionally uses ITSxrust (https://github.com/ayobi/ITSxRust) to remove the conserved SSU and LSU flanks. Bioconda provides ITSxrust for x86_64 only. On Apple Silicon (arm64), remove `itsxrust` from the YAML and compile it natively into the environment instead (requires a Rust toolchain, e.g. from a temporary conda environment with `rust` and `pkg-config`):
+
+``` bash
+curl -L https://github.com/ayobi/ITSxRust/archive/refs/tags/v0.3.0.tar.gz | tar xz
+cd ITSxRust-0.3.0 && cargo build --release --locked
+P=$(conda run -n python-311 printenv CONDA_PREFIX)
+install -m 0755 target/release/itsxrust $P/bin/
+install -d $P/share/itsxrust/hmm
+install -m 0644 data/hmm/F.hmm $P/share/itsxrust/hmm/
+```
+
+### Reference database preparation
+
+The marker is selected with the `marker` parameter in the YAML header: `16S` uses SILVA 138.2 SSU Ref NR and `ITS` uses the UNITE general release. Each reference requires two files: a minimap2 index and a taxonomy lookup table. These are built once and reused across projects.
+
+#### SILVA (16S)
+
+**Step 1 — Download SILVA 138.2 files** from https://www.arb-silva.de/archive/
+
+- `SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz` — reference sequences
+- `tax_slv_ssu_138.2.txt` — taxonomy map
+
+**Step 2 — Process with taxreftool**
+
+taxreftool is an R package that reformats SILVA sequences and taxonomy into pipeline-compatible files. Install from https://github.com/msuokas-bco/taxreftool and run:
+
+``` r
+library(taxreftool)
+
+buildSilvaRef(
+  fin           = "SILVA_138.2_SSURef_NR99_tax_silva.fasta.gz",
+  ftax          = "tax_slv_ssu_138.2.txt",
+  fout_fasta    = "~/reference/silva-138.2.fasta.gz",
+  fout_taxonomy = "~/reference/silva-1382-taxa.tsv",
+  compress      = TRUE,
+  n_euk         = 100
+)
+```
+
+`n_euk` controls how many eukaryotic sequences are included in the reference to aid detection of non-target reads. Adjust as needed.
+
+**Step 3 — Build minimap2 index**
+
+``` bash
+minimap2 -x lr:hq -d ~/reference/silva-ref.mmi ~/reference/silva-138.2.fasta.gz
+```
+
+The index is built with the same `lr:hq` preset used during alignment. Indexing is memory-intensive but only needs to be done once. Note that k-mer and minimizer sizes are determined when reference index is being built.
+
+#### UNITE (ITS)
+
+**Step 1 — Download the UNITE general FASTA release** (e.g. `sh_general_release_dynamic_all_19.02.2025.fasta`) from https://unite.ut.ee/repository.php. Taxonomy is embedded in the FASTA headers.
+
+**Step 2 — Process with taxreftool**
+
+``` r
+library(taxreftool)
+
+buildUniteRef(
+  fin             = "sh_general_release_dynamic_all_19.02.2025.fasta",
+  fout_fasta      = "~/reference/unite_dynamic.fasta",
+  fout_taxonomy   = "~/reference/unite-taxa.tsv",
+  include.species = TRUE
+)
+```
+
+**Step 3 — Build minimap2 index**
+
+``` bash
+minimap2 -x lr:hq -d ~/reference/unite-ref.mmi ~/reference/unite_dynamic.fasta
+```
+
+### Setup
+
+Output directories for results and mapping files are created if they don't exist. Raw read files are expected in `reads/raw/` as `.fastq.gz` files. The DNA control standard reads used for the accuracy assessment are read from `reads/demuxed/dna_cs/dna_cs.fastq.gz`.
+
+```{r settings}
+
+# Create directories
+dir.create("results", showWarnings = FALSE)
+dir.create("mapping", showWarnings = FALSE)
+
+# DNA CS reads written by bco_demux (merged by hand for multi-run datasets)
+dna_cs_reads <- "reads/demuxed/dna_cs/dna_cs.fastq.gz"
+
+```
+
+### Demultiplex reads
+
+Reads are demultiplexed using **BCO_demux_tool** (http://www.github.com/msuokas-bco/bco_demux_tool). The tool assigns reads to samples based on barcode sequences defined in the samplesheet, reorients any reverse-complement reads to the forward direction, and trims PCR primers from both ends. The `--project` option is set from the `marker` parameter (`16S` or `ITS`). Output files are written per sample to `reads/demuxed/trimmed_reads`.
+
+The tool also aligns all input reads to the DNA control standard (CS) sequence and writes matching reads to `reads/demuxed/dna_cs/dna_cs.fastq.gz`.
+
+Multi-run datasets are demultiplexed manually: set `demux: false` in the YAML header and copy the primer-trimmed per-sample files (`<sample>_trimmed.fastq.gz`) to `reads/demuxed/trimmed_reads`. This step is then skipped. The DNA CS files of all runs must be merged into the same location (gzip files can be concatenated directly):
+
+``` bash
+mkdir -p reads/demuxed/dna_cs
+cat run1/dna_cs/dna_cs.fastq.gz run2/dna_cs/dna_cs.fastq.gz > reads/demuxed/dna_cs/dna_cs.fastq.gz
+```
+
+```{bash demux, eval = TRUE}
+
+source $HOME/.miniconda3/etc/profile.d/conda.sh
+conda activate python-311
+
+if [ "$DEMUX" = "true" ]; then
+  bco_demux.py \
+    --input reads/raw \
+    --project $MARKER \
+    --samplesheet metadata.tsv \
+    --output reads/demuxed
+fi
+
+```
+
+### Sequencing run accuracy
+
+Sequencing run accuracy is assessed by aligning reads against the 3.6 kbp DNA control standard (CS) fragment supplied with the Oxford Nanopore sequencing kit. The CS fragment serves as an internal quality benchmark — its known sequence allows per-read alignment identity to be calculated, giving a reliable picture of overall run quality independent of the biological sample. The CS reads extracted during demultiplexing are used, so the accuracy covers all runs of a multi-run dataset.
+
+```{r dna_cs, eval = TRUE}
+
+if (!file.exists(dna_cs_reads)) {
+  stop("DNA CS reads not found: ", dna_cs_reads,
+       " (run demultiplexing, or merge per-run dna_cs files for multi-run datasets)")
+}
+
+# display_read_accuracy() calls minimap2 and samtools; use the pipeline environment's versions
+Sys.setenv(PATH = paste(path.expand("~/.miniconda3/envs/python-311/bin"),
+                        Sys.getenv("PATH"), sep = ":"))
+
+accuracy <- display_read_accuracy(dna_cs_reads, output_format = "plot",
+                                       theme = "litera")
+
+saveRDS(accuracy, "results/accuracy.rds")
+
+```
+
+The accuracy results are here presented as ggplot. A well-performing run on a high-accuracy flow cell typically shows the distribution centred above Q20 (99% identity) and 95% of the reads have accuracy above 98%.
+
+```{r accuracy}
+
+accuracy <- readRDS("results/accuracy.rds")
+print(accuracy)
+
+```
+
+### ITS region extraction (ITS only)
+
+ITS1F–ITS4 amplicons retain roughly 80 bp of the SSU and 40 bp of the LSU gene after primer trimming. Some UNITE references include part of these flanks while most do not, so untrimmed reads gain extra alignment score against references that happen to contain flank sequence, and near-ties between species are decided by reference length rather than ITS differences. The flanks also align separately to SSU-containing references, which masks the supplementary-alignment signal of genuine chimeras.
+
+ITSxrust locates the SSU, 5.8S and LSU anchors with HMMER and extracts the full ITS1–5.8S–ITS2 region. Samples are processed in parallel with about four HMMER threads per sample (fewer parallel jobs and more threads each when there are only a few samples), the extracted reads are compressed on the fly and written to `reads/its`, and a per-sample QC summary is written to `results/itsxrust_qc`. Read IDs are kept unchanged and file names are preserved so that dereplication works as for 16S.
+
+```{bash itsxrust, eval = TRUE}
+
+source $HOME/.miniconda3/etc/profile.d/conda.sh
+conda activate python-311
+
+if [ "$MARKER" = "ITS" ]; then
+  mkdir -p reads/its results/itsxrust_qc
+  hmm="$CONDA_PREFIX/share/itsxrust/hmm/F.hmm"
+  # nhmmer scales poorly beyond ~4 threads, so run several samples in parallel
+  # with ~4 threads each, but never more jobs than samples
+  n=$(ls reads/demuxed/trimmed_reads/*.fastq.gz 2> /dev/null | wc -l)
+  if [ "$n" -eq 0 ]; then
+    echo "No reads found in reads/demuxed/trimmed_reads"; exit 1
+  fi
+  jobs=$(( N_THREADS / 4 > 1 ? N_THREADS / 4 : 1 ))
+  jobs=$(( n < jobs ? n : jobs ))
+  cpu=$(( N_THREADS / jobs ))
+  echo "ITSxrust: $n samples, $jobs parallel jobs, $cpu threads each"
+  rm -f results/itsxrust_qc/failed.txt
+  for f in reads/demuxed/trimmed_reads/*.fastq.gz; do
+    s=$(basename "$f" .fastq.gz)
+    # itsxrust writes uncompressed output, so stream it through pigz
+    { ( set -o pipefail
+        itsxrust extract -i "$f" -o /dev/stdout --output-format fastq \
+            --hmm "$hmm" --preset ont --plain-ids --hmmer-cpu "$cpu" \
+            --qc-json "results/itsxrust_qc/$s.json" 2> "results/itsxrust_qc/$s.log" |
+          pigz -p 2 > "reads/its/$s.fastq.gz" ) ||
+      { rm -f "reads/its/$s.fastq.gz"; echo "$s" >> results/itsxrust_qc/failed.txt; }; } &
+    while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do sleep 1; done
+  done
+  wait
+  # Stop if any sample failed (details in results/itsxrust_qc/<sample>.log)
+  if [ -s results/itsxrust_qc/failed.txt ]; then
+    echo "ITSxrust failed for:"; cat results/itsxrust_qc/failed.txt; exit 1
+  fi
+fi
+
+```
+
+### Dereplication
+
+All sample reads are pooled and dereplicated into a single global FASTA file using vsearch. Dereplication collapses identical sequences into one representative entry, reducing the number of sequences that need to be aligned. Per-sample read counts for each unique sequence are tracked simultaneously, preserving the abundance information needed to reconstruct the count table after taxonomy assignment.
+
+```{bash dereplicate, eval = TRUE}
+
+source $HOME/.miniconda3/etc/profile.d/conda.sh
+conda activate python-311
+
+vsearch_dereplicate.py --input_dir $READ_DIR \
+  --output_fasta mapping/derep.fasta \
+  --output_table mapping/derep.tsv \
+  --strip_suffix _trimmed \
+  --threads $N_THREADS
+
+```
+
+### Alignment to reference
+
+Dereplicated sequences are aligned to the marker-specific reference database (SILVA for 16S, UNITE for ITS) using minimap2 with long-read high-quality (lr:hq) settings. Only forward-strand alignments are retained. The output is name-sorted so that all hits of each sequence are consecutive, as required by alignment_to_taxa.py (v1.3.0 or later).
+
+```{bash align, eval = TRUE}
+
+source $HOME/.miniconda3/etc/profile.d/conda.sh
+conda activate python-311
+
+minimap2 -ax lr:hq -t $N_THREADS -N 20 --for-only \
+  $REF_MMI mapping/derep.fasta | samtools sort -n -o mapping/aligned.bam
+
+```
+
+Alignment results are converted to per-sample taxonomy counts using alignment_to_taxa.py. For each read, secondary hits that score below 97% of the best alignment score are discarded. If only the top hit remains, taxonomy is assigned directly. If multiple hits fall within the near-best band — indicating genuine ambiguity between references — the lowest common ancestor (LCA) is used, requiring 80% agreement across all matched references at each taxonomic rank. References lacking annotation at a rank count against the threshold, preventing over-assignment at deeper ranks.
+
+```{bash convert_to_taxa, eval = TRUE}
+
+source $HOME/.miniconda3/etc/profile.d/conda.sh
+conda activate python-311
+
+alignment_to_taxa.py \
+  --bam mapping/aligned.bam --score-threshold 0.97 \
+  --taxonomy $REF_TAXA \
+  --abundance mapping/derep.tsv --lca-threshold 0.80 \
+  --output-dir mapping
+
+```
+
+### Import tables to R
+
+Count table, taxonomy, and sample metadata are read from the TSV files produced by the mapping pipeline. Each table uses a shared identifier system — TaxID for features, sample name for columns — that allows the three tables to be joined unambiguously into the experiment object. Taxonomy rows and metadata rows are matched by identifier and reordered to follow the count table, so the row order in `metadata.tsv` does not matter. The run stops if a sequenced sample is missing from the metadata, and metadata samples without sequence data are reported and dropped.
+
+```{r import}
+
+# Read count table and process data
+counts_table <- read_tsv("mapping/abundance_table.tsv",
+                         show_col_types = FALSE)
+counts_table <- counts_table %>% column_to_rownames(var = "TaxID")
+counts_table <- as.matrix(counts_table)
+
+# Read taxonomy and process data
+taxon_table <- read_tsv("mapping/taxonomy_table.tsv",
+                        show_col_types = FALSE)
+
+# Prepare taxonomy table
+taxon_table <- taxon_table %>% column_to_rownames(var = "TaxID")
+
+# Stop if counts and taxonomy features do not match
+tax_idx <- match(rownames(counts_table), rownames(taxon_table))
+if (anyNA(tax_idx)) {
+  stop("Features missing from taxonomy_table.tsv: ",
+       paste(rownames(counts_table)[is.na(tax_idx)], collapse = ", "))
+}
+taxon_table <- taxon_table[tax_idx, , drop = FALSE]
+
+# Prepare metadata table
+
+# Find the sample ID column (any letter case) and read only it as character,
+# so IDs like "001" keep their leading zeros. Other column types are guessed
+meta_cols <- names(read_tsv("metadata.tsv", n_max = 0, show_col_types = FALSE))
+id_col <- meta_cols[tolower(meta_cols) == "sampleid"]
+if (length(id_col) != 1) stop("metadata.tsv must contain exactly one 'sampleid' column")
+
+meta <- read_tsv("metadata.tsv", col_types = setNames(list(col_character()), id_col),
+                 na = c("", "NA")) %>%
+  rename(sampleid = all_of(id_col)) %>%
+  column_to_rownames(var = "sampleid")
+
+# Stop if any sequenced sample is missing from the metadata
+meta_idx <- match(colnames(counts_table), rownames(meta))
+if (anyNA(meta_idx)) {
+  stop("Samples missing from metadata.tsv: ",
+       paste(colnames(counts_table)[is.na(meta_idx)], collapse = ", "))
+}
+
+# Report metadata samples without sequence data
+unused <- setdiff(rownames(meta), colnames(counts_table))
+if (length(unused) > 0) {
+  message("Metadata samples without sequence data (dropped): ",
+          paste(unused, collapse = ", "))
+}
+
+# Reorder metadata rows to match count table column order
+meta <- meta[meta_idx, , drop = FALSE]
+
+```
+
+The three tables are combined into a TreeSummarizedExperiment (TSE) object — a Bioconductor container that keeps counts, taxonomy, and metadata linked by shared sample and feature identifiers. Samples with zero total counts are removed before saving to prevent downstream errors.
+
+```{r tse}
+
+# Create tse object
+tse <- TreeSummarizedExperiment(
+  assay = SimpleList(counts = counts_table),
+  rowData = DataFrame(taxon_table),
+  colData = DataFrame(meta)
+)
+
+# Remove samples with zero total counts
+zero_count_samples <- colnames(tse)[colSums(assay(tse)) == 0]
+if (length(zero_count_samples) > 0) {
+  message("Removing ", length(zero_count_samples), " sample(s) with zero counts: ",
+          paste(zero_count_samples, collapse = ", "))
+  tse <- tse[, colSums(assay(tse)) > 0]
+}
+
+tse
+
+# Save unfiltered object as file
+saveRDS(tse, "results/unmodified_tse.rds")
+```
+
+### Filter non-target features
+
+Features outside the target group are removed from the TSE object. For 16S, universal primers also amplify mitochondrial and chloroplast rRNA genes, which share sequence similarity with bacterial 16S. These organellar reads and any eukaryotic sequences are excluded and only Bacteria and Archaea are retained. For ITS, only Fungi are retained.
+
+```{r filter_features}
+
+if (marker == "16S") {
+  tse <- tse[rowData(tse)$Kingdom %in% c("k__Bacteria", "k__Archaea")]
+  tse <- tse[!rowData(tse)$Family %in% "f__Mitochondria"]
+  tse <- tse[!rowData(tse)$Order %in% "o__Chloroplast"]
+} else {
+  tse <- tse[rowData(tse)$Kingdom %in% "k__Fungi"]
+}
+
+tse
+```
+
+Total microbial read counts per sample are tabulated after filtering. This gives a quick overview of sequencing depth and helps identify samples with unusually low counts that may warrant exclusion or cautious interpretation downstream.
+
+```{r table}
+
+# Count colsums and create table
+sum <- data.frame(SampleID = rownames(colData(tse)), Total = colSums(assay(tse, "counts")))
+kable(sum, booktabs = TRUE, label = "total counts", format = "html")
+
+```
+
+Taxonomy strings include rank prefixes (e.g. `k__`, `f__`) and placeholders for ranks that could not be resolved in the reference database ("Incertae Sedis" in SILVA, e.g. "Saccharomycetales_fam_Incertae_sedis" in UNITE). Prefixes are stripped for readability. Placeholders and ranks left empty after prefix removal (e.g. `s__`) are replaced with NA so that unresolved ranks are handled consistently as missing data in downstream analysis rather than appearing as a spurious taxon name.
+
+```{r taxa_wrangling}
+
+# Data frame from taxonomy
+taxonomies <- data.frame(rowData(tse))
+
+# Substitute Incertae Sedis placeholders (SILVA and UNITE styles) across all columns
+taxonomies <- taxonomies %>% mutate(across(c(everything()),
+                ~ sub("Incertae[ _][Ss]edis", NA , .)))
+
+# Remove taxa prefixes and set empty ranks to NA
+taxonomies <- taxonomies %>%
+mutate(across(Kingdom:Species, function(x) na_if(gsub(pattern = "[a-zA-Z]__",
+                                                replacement = "", x = x), "")))
+
+# Replace taxonomy in TSE
+rowData(tse) <- taxonomies
+
+```
+
+### Save data to files
+
+The processed TSE object is saved as an RDS file for direct loading in R-based downstream analysis. Count table, taxonomy, and metadata are also exported as flat TSV files, making the results accessible to other tools and programming environments outside of R.
+
+```{r save_data}
+
+# RDS
+saveRDS(tse, "results/tse.rds")
+
+# check.names = FALSE keeps sample IDs and column names as they are
+# (otherwise e.g. "001" becomes "X001" and "s-1" becomes "s.1")
+
+# Abundance table
+write_tsv(data.frame(Feature = rownames(tse), assay(tse, "counts"),
+                     check.names = FALSE),
+          "results/abundance_table.tsv")
+
+# Taxonomy
+write_tsv(data.frame(Feature = rownames(tse), rowData(tse), check.names = FALSE),
+          "results/taxonomy_table.tsv")
+
+# Metadata
+write_tsv(data.frame(sampleid = colnames(tse), colData(tse), check.names = FALSE),
+          "results/metadata.tsv")
+
+```
